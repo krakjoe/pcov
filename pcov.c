@@ -307,10 +307,17 @@ static zend_always_inline int php_pcov_has(zend_string *filename, uint32_t linen
 	return 0;
 } /* }}} */
 
+static zend_always_inline zend_bool php_pcov_wants_frame(zend_execute_data *execute_data) { /* {{{ */
+	zend_string *filename = EX(func)->op_array.filename;
+
+	/* The directory is gone after RSHUTDOWN, and user code can still run then, a session handler
+	 * for example. */
+	return PCG(directory) && filename && php_pcov_wants(filename);
+} /* }}} */
+
 static zend_always_inline int php_pcov_trace(zend_execute_data *execute_data) { /* {{{ */
     if (PCG(enabled)) {
-		if (php_pcov_wants(EX(func)->op_array.filename) &&
-			!php_pcov_ignored_opcode(EX(opline)->opcode) &&
+		if (!php_pcov_ignored_opcode(EX(opline)->opcode) &&
 			!php_pcov_has(EX(func)->op_array.filename, EX(opline)->lineno)) {
 
 			php_coverage_t *coverage = php_pcov_create(execute_data);
@@ -364,6 +371,14 @@ zend_op_array* php_pcov_compile_file(zend_file_handle *fh, int type) { /* {{{ */
 
 void php_pcov_execute_ex(zend_execute_data *execute_data) { /* {{{ */
 	int zrc		= 0;
+	zend_bool wanted	= php_pcov_wants_frame(execute_data);
+
+	/* This runs for every user function. One in a file we don't want is never traced, so it can
+	 * run in the engine's own loop, and anything it calls ends up here again. */
+	if (!wanted) {
+		zend_execute_ex_function(execute_data);
+		return;
+	}
 
 #ifdef ZEND_CHECK_STACK_LIMIT
 	/* Mirrors the prologue of the engine's own execute_ex (Zend/zend_vm_execute.skl).
@@ -379,13 +394,16 @@ void php_pcov_execute_ex(zend_execute_data *execute_data) { /* {{{ */
 #endif /* ZEND_CHECK_STACK_LIMIT */
 
 	while (1) {
-		zrc = php_pcov_trace(execute_data);
+		zrc = wanted ?
+			php_pcov_trace(execute_data) :
+			zend_vm_call_opcode_handler(execute_data);
 
 		if (zrc != SUCCESS) {
 			if (zrc < SUCCESS) {
 				return;
 			}
 			execute_data = EG(current_execute_data);
+			wanted = php_pcov_wants_frame(execute_data);
 		}
 	}
 } /* }}} */
@@ -552,6 +570,7 @@ PHP_RSHUTDOWN_FUNCTION(pcov)
 
 	if (PCG(directory)) {
 		zend_string_release(PCG(directory));
+		PCG(directory) = NULL;
 	}
 
 	if (PCG(exclude)) {
